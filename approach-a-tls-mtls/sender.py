@@ -181,7 +181,10 @@ def send_file(filepath: str, host: str, port: int, certs_dir: str) -> None:
 
         timer.report("Send")
 
-        conn.shutdown(socket.SHUT_RDWR)
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         conn.close()
 
     except ssl.SSLCertVerificationError as e:

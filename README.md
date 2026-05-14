@@ -30,6 +30,18 @@ cd SecurityEngineering
 pip install -r requirements.txt
 ```
 
+### 🌟 Recommended: Interactive Evaluation Suite (Run Everything in One Go)
+
+For fast, interactive grading and seamless testing of all components, execute the guided evaluation suite. It automatically handles key/certificate generation, payload creation, execution of both approaches with beautiful progress bars, and simulates mid-stream connection failures to demonstrate resumability:
+
+```bash
+python run_demo.py
+```
+
+---
+
+### Manual Execution Steps
+
 ### 2. Generate the 4 GB Test File
 
 ```bash
