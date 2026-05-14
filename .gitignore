@@ -1,0 +1,29 @@
+# Test files (4 GB binary — never commit)
+*.bin
+test_4gb.bin
+
+# Temporary transfer files
+*.tmp
+
+# Generated certificates and keys (secrets — never commit)
+approach-a-tls-mtls/certs/
+approach-b-encrypted-envelope/keys/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+*.egg-info/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.qodo/
+
+# OS
+.DS_Store
+Thumbs.db

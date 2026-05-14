@@ -1,0 +1,8 @@
+# Secure file transfer dependencies
+# The 'cryptography' library provides well-audited implementations of:
+#   - AES-256-GCM (AEAD symmetric encryption)
+#   - X25519 (ECDHE key exchange)
+#   - Ed25519 (digital signatures)
+#   - HKDF (key derivation)
+#   - X.509 certificate handling
+cryptography>=42.0
