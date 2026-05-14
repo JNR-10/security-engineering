@@ -4,6 +4,7 @@ test_4gb.bin
 
 # Temporary transfer files
 *.tmp
+*.resume
 
 # Generated certificates and keys (secrets — never commit)
 approach-a-tls-mtls/certs/

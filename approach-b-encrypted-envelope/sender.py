@@ -5,6 +5,9 @@ Approach B — Encrypted Envelope Sender (Server)
 Performs Ed25519 mutual auth + X25519 ECDHE key exchange over plain TCP,
 then streams per-chunk AES-256-GCM encrypted data.
 
+Supports resumable transfer: receiver can request to start from a specific
+chunk offset, and the sender will seek to that position and stream from there.
+
 Usage:
     python sender.py <file_to_send> [--host HOST] [--port PORT]
 """
@@ -29,7 +32,7 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import (
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, InvalidTag
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from shared.constants import (
@@ -47,6 +50,12 @@ from shared.utils import (
     progress_bar,
     recv_exact,
 )
+
+
+# --- Reserved nonces (must not collide with chunk nonces 0..N-1) ---
+NONCE_METADATA = b"\xff" * AEAD_NONCE_SIZE           # Metadata message
+NONCE_SENTINEL = b"\xfe" + b"\xff" * (AEAD_NONCE_SIZE - 1)  # Sentinel message
+NONCE_RESUME   = b"\xfd" + b"\xff" * (AEAD_NONCE_SIZE - 1)  # Resume negotiation
 
 
 def load_private_key(path: str) -> Ed25519PrivateKey:
@@ -68,14 +77,6 @@ def perform_handshake(
 ) -> bytes:
     """
     Sender-side handshake: mutual auth + key exchange.
-
-    1. Generate ephemeral X25519 keypair
-    2. Sign ephemeral pub with Ed25519 identity key
-    3. Send ephemeral pub + signature
-    4. Receive peer's ephemeral pub + signature
-    5. Verify peer's signature
-    6. Compute X25519 shared secret → HKDF → session key
-
     Returns 32-byte session key.
     """
     # Generate ephemeral X25519 (forward secrecy — discarded after)
@@ -125,8 +126,26 @@ def perform_handshake(
     return session_key
 
 
+def send_encrypted(sock: socket.socket, aesgcm: AESGCM,
+                   nonce: bytes, data: bytes, aad: bytes) -> None:
+    """Encrypt data and send with length prefix + nonce + ciphertext."""
+    ct = aesgcm.encrypt(nonce, data, aad)
+    sock.sendall(struct.pack("!I", len(ct)))
+    sock.sendall(nonce)
+    sock.sendall(ct)
+
+
+def recv_encrypted(sock: socket.socket, aesgcm: AESGCM, aad: bytes) -> tuple:
+    """Receive and decrypt a length-prefixed encrypted message. Returns (nonce, plaintext)."""
+    ct_len = struct.unpack("!I", recv_exact(sock, 4))[0]
+    nonce = recv_exact(sock, AEAD_NONCE_SIZE)
+    ct = recv_exact(sock, ct_len)
+    plaintext = aesgcm.decrypt(nonce, ct, aad)
+    return nonce, plaintext
+
+
 def send_file(filepath: str, host: str, port: int, keys_dir: str) -> None:
-    """Authenticate, encrypt, and stream a file over plain TCP."""
+    """Authenticate, encrypt, and stream a file over plain TCP with resume support."""
     # Load identity keys
     my_key = load_private_key(os.path.join(keys_dir, "sender_key.pem"))
     peer_pub = load_public_key(os.path.join(keys_dir, "receiver_key.pub"))
@@ -179,20 +198,42 @@ def send_file(filepath: str, host: str, port: int, keys_dir: str) -> None:
             "chunk_size": CHUNK_SIZE,
         }).encode("utf-8")
 
-        meta_nonce = b"\xff" * AEAD_NONCE_SIZE
-        meta_ct = aesgcm.encrypt(meta_nonce, meta, b"metadata")
-        conn.sendall(struct.pack("!I", len(meta_ct)))
-        conn.sendall(meta_nonce)
-        conn.sendall(meta_ct)
+        send_encrypted(conn, aesgcm, NONCE_METADATA, meta, b"metadata")
         print(f"  ✓ Metadata sent")
 
-        # Phase 3: Encrypted chunks
-        print(f"\n[Sender] Phase 3: Streaming...")
+        # Phase 2.5: Resume negotiation — receive resume offset from receiver
+        print(f"\n[Sender] Phase 2.5: Resume negotiation...")
+        try:
+            _, resume_data = recv_encrypted(conn, aesgcm, b"resume")
+            resume_info = json.loads(resume_data.decode("utf-8"))
+            resume_from = resume_info.get("resume_from_chunk", 0)
+        except (InvalidTag, json.JSONDecodeError, KeyError):
+            print(f"  ⚠ Invalid resume request, starting from 0")
+            resume_from = 0
+
+        # Validate resume offset
+        if resume_from < 0 or resume_from > total_chunks:
+            print(f"  ⚠ Invalid resume offset {resume_from}, starting from 0")
+            resume_from = 0
+
+        if resume_from > 0:
+            print(f"  ✓ Resuming from chunk {resume_from}/{total_chunks} "
+                  f"({resume_from * CHUNK_SIZE / (1024**2):.0f} MB already received)")
+        else:
+            print(f"  ✓ Fresh transfer (no resume)")
+
+        # Phase 3: Encrypted chunks (starting from resume_from)
+        remaining = total_chunks - resume_from
+        print(f"\n[Sender] Phase 3: Streaming {remaining} chunks...")
         timer = TransferTimer()
         timer.start()
-        idx = 0
+        idx = resume_from
 
         with open(filepath, "rb") as f:
+            # Seek to the resume position
+            if resume_from > 0:
+                f.seek(resume_from * CHUNK_SIZE)
+
             while True:
                 plain = f.read(CHUNK_SIZE)
                 if not plain:
@@ -221,18 +262,15 @@ def send_file(filepath: str, host: str, port: int, keys_dir: str) -> None:
         sentinel = json.dumps({
             "type": "DONE",
             "chunks_sent": idx,
+            "resume_from": resume_from,
             "session_id": session_id,
         }).encode("utf-8")
 
-        sentinel_nonce = b"\xfe" + b"\xff" * (AEAD_NONCE_SIZE - 1)
-        sentinel_ct = aesgcm.encrypt(sentinel_nonce, sentinel, b"sentinel")
-
         conn.sendall(struct.pack("!I", 0))  # end-of-data marker
-        conn.sendall(struct.pack("!I", len(sentinel_ct)))
-        conn.sendall(sentinel_nonce)
-        conn.sendall(sentinel_ct)
+        send_encrypted(conn, aesgcm, NONCE_SENTINEL, sentinel, b"sentinel")
 
-        print(f"\n\n[Sender] {idx} chunks sent. Sentinel transmitted.")
+        print(f"\n\n[Sender] {idx - resume_from} chunks sent "
+              f"(chunks {resume_from}–{idx - 1}). Sentinel transmitted.")
 
         try:
             resp = conn.recv(1024)

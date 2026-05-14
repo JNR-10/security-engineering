@@ -6,6 +6,10 @@ Connects to sender over plain TCP, performs mutual authentication via Ed25519,
 derives session key via X25519 ECDHE + HKDF, then receives per-chunk
 AES-256-GCM encrypted data.
 
+Supports resumable transfer: if a previous transfer was interrupted, the
+receiver detects the partial temp file + state, re-hashes existing data,
+and requests the sender to resume from where it left off.
+
 Usage:
     python receiver.py [--host HOST] [--port PORT] [--output-dir DIR]
 """
@@ -49,6 +53,15 @@ from shared.utils import (
 )
 
 
+# --- Reserved nonces (must match sender) ---
+NONCE_METADATA = b"\xff" * AEAD_NONCE_SIZE
+NONCE_SENTINEL = b"\xfe" + b"\xff" * (AEAD_NONCE_SIZE - 1)
+NONCE_RESUME   = b"\xfd" + b"\xff" * (AEAD_NONCE_SIZE - 1)
+
+# --- Resume state file suffix ---
+RESUME_STATE_SUFFIX = ".resume"
+
+
 def load_private_key(path: str) -> Ed25519PrivateKey:
     with open(path, "rb") as f:
         return serialization.load_pem_private_key(f.read(), password=None)
@@ -67,9 +80,7 @@ def perform_handshake(
     """
     Receiver side of the handshake. Mirrors the sender's handshake but
     receives first, then sends.
-
-    Returns:
-        32-byte AES-256-GCM session key.
+    Returns 32-byte AES-256-GCM session key.
     """
     # Receive sender's ephemeral public key + signature
     peer_ephemeral_pub_bytes = recv_exact(sock, X25519_KEY_SIZE)
@@ -103,7 +114,6 @@ def perform_handshake(
     shared_secret = my_ephemeral.exchange(peer_ephemeral_pub)
 
     # Derive session key — salt order must match sender
-    # Sender's ephemeral pub comes first (same order as sender)
     salt = peer_ephemeral_pub_bytes + my_ephemeral_pub_bytes
     session_key = HKDF(
         algorithm=hashes.SHA256(),
@@ -116,12 +126,152 @@ def perform_handshake(
     return session_key
 
 
+def send_encrypted(sock: socket.socket, aesgcm: AESGCM,
+                   nonce: bytes, data: bytes, aad: bytes) -> None:
+    """Encrypt data and send with length prefix + nonce + ciphertext."""
+    ct = aesgcm.encrypt(nonce, data, aad)
+    sock.sendall(struct.pack("!I", len(ct)))
+    sock.sendall(nonce)
+    sock.sendall(ct)
+
+
+def recv_encrypted(sock: socket.socket, aesgcm: AESGCM, aad: bytes) -> tuple:
+    """Receive and decrypt a message. Returns (nonce, plaintext)."""
+    ct_len = struct.unpack("!I", recv_exact(sock, 4))[0]
+    nonce = recv_exact(sock, AEAD_NONCE_SIZE)
+    ct = recv_exact(sock, ct_len)
+    plaintext = aesgcm.decrypt(nonce, ct, aad)
+    return nonce, plaintext
+
+
+def get_resume_state_path(temp_path: str) -> str:
+    """Get the path for the resume state file."""
+    return temp_path + RESUME_STATE_SUFFIX
+
+
+def save_resume_state(temp_path: str, filename: str, file_sha256: str,
+                      chunks_received: int) -> None:
+    """
+    Save resume state to disk so the receiver can resume after a crash.
+
+    The state file records:
+      - filename and hash: to verify we're resuming the same file
+      - chunks_received: where to resume from
+    """
+    state = {
+        "filename": filename,
+        "file_sha256": file_sha256,
+        "chunks_received": chunks_received,
+        "bytes_received": chunks_received * CHUNK_SIZE,
+        "temp_path": temp_path,
+        "timestamp": time.time(),
+    }
+    state_path = get_resume_state_path(temp_path)
+    with open(state_path, "w") as f:
+        json.dump(state, f, indent=2)
+
+
+def load_resume_state(temp_path: str, filename: str, file_sha256: str) -> int:
+    """
+    Check if a valid resume state exists for the given file.
+
+    Returns:
+        Number of chunks already received (0 if no valid resume state).
+    """
+    state_path = get_resume_state_path(temp_path)
+
+    if not os.path.exists(state_path) or not os.path.exists(temp_path):
+        return 0
+
+    try:
+        with open(state_path, "r") as f:
+            state = json.load(f)
+
+        # Verify the state matches this file
+        if state.get("filename") != filename:
+            print(f"  ⚠ Resume state filename mismatch, starting fresh")
+            return 0
+        if state.get("file_sha256") != file_sha256:
+            print(f"  ⚠ Resume state hash mismatch (different file), starting fresh")
+            return 0
+
+        chunks = state.get("chunks_received", 0)
+        expected_bytes = chunks * CHUNK_SIZE
+        actual_bytes = os.path.getsize(temp_path)
+
+        # Verify the temp file size matches the state
+        if actual_bytes < expected_bytes:
+            print(f"  ⚠ Temp file smaller than expected "
+                  f"({actual_bytes} < {expected_bytes}), starting fresh")
+            return 0
+
+        # If temp file is larger, truncate to the last verified chunk boundary
+        if actual_bytes > expected_bytes:
+            print(f"  ⚠ Temp file has extra bytes, truncating to chunk boundary")
+            with open(temp_path, "r+b") as tf:
+                tf.truncate(expected_bytes)
+
+        return chunks
+
+    except (json.JSONDecodeError, KeyError, OSError) as e:
+        print(f"  ⚠ Invalid resume state: {e}")
+        return 0
+
+
+def cleanup_resume_state(temp_path: str) -> None:
+    """Remove the resume state file."""
+    state_path = get_resume_state_path(temp_path)
+    try:
+        if os.path.exists(state_path):
+            os.unlink(state_path)
+    except OSError:
+        pass
+
+
+def rehash_existing_data(temp_path: str, chunks: int) -> hashlib._Hash:
+    """
+    Re-compute the running SHA-256 hash for the existing temp file data.
+    This is necessary to continue the hash from where we left off.
+
+    Args:
+        temp_path: Path to the temp file with partial data.
+        chunks: Number of verified chunks in the temp file.
+
+    Returns:
+        hashlib hash object with the state up to the given chunks.
+    """
+    h = hashlib.new(HASH_ALGORITHM)
+    bytes_to_hash = chunks * CHUNK_SIZE
+
+    print(f"  Re-hashing {bytes_to_hash / (1024**2):.0f} MB of existing data...")
+    start = time.time()
+
+    with open(temp_path, "rb") as f:
+        remaining = bytes_to_hash
+        while remaining > 0:
+            read_size = min(CHUNK_SIZE, remaining)
+            data = f.read(read_size)
+            if not data:
+                break
+            h.update(data)
+            remaining -= len(data)
+
+    elapsed = time.time() - start
+    speed = (bytes_to_hash / (1024**2)) / elapsed if elapsed > 0 else 0
+    print(f"  ✓ Re-hashed in {elapsed:.1f}s ({speed:.0f} MB/s)")
+
+    return h
+
+
 def receive_file(host: str, port: int, output_dir: str, keys_dir: str) -> None:
-    """Authenticate, receive, decrypt, and verify a file."""
+    """Authenticate, receive, decrypt, and verify a file with resume support."""
     my_signing_key = load_private_key(os.path.join(keys_dir, "receiver_key.pem"))
     peer_verify_key = load_public_key(os.path.join(keys_dir, "sender_key.pub"))
 
     temp_path = None
+    chunk_index = 0
+    current_filename = None
+    current_hash = None
 
     for attempt in range(1, MAX_RETRIES + 1):
         try:
@@ -145,12 +295,8 @@ def receive_file(host: str, port: int, output_dir: str, keys_dir: str) -> None:
 
             # --- Phase 2: Receive Encrypted Metadata ---
             print(f"\n[Receiver] Phase 2: Receiving metadata...")
-            meta_len = struct.unpack("!I", recv_exact(conn, 4))[0]
-            meta_nonce = recv_exact(conn, AEAD_NONCE_SIZE)
-            meta_ct = recv_exact(conn, meta_len)
-
             try:
-                meta_plain = aesgcm.decrypt(meta_nonce, meta_ct, b"metadata")
+                _, meta_plain = recv_encrypted(conn, aesgcm, b"metadata")
             except InvalidTag:
                 print(f"[FAIL] Metadata decryption failed — tampered!", file=sys.stderr)
                 conn.close()
@@ -169,18 +315,46 @@ def receive_file(host: str, port: int, output_dir: str, keys_dir: str) -> None:
             print(f"  SHA-256:    {expected_hash}")
             print(f"  Session ID: {session_id[:16]}...")
 
-            # --- Phase 3: Receive Encrypted Chunks ---
+            # --- Phase 2.5: Resume negotiation ---
             final_path = os.path.join(output_dir, filename)
             temp_path = get_temp_path(final_path)
-            cleanup_temp(temp_path)
 
-            print(f"\n[Receiver] Phase 3: Receiving encrypted file...")
+            print(f"\n[Receiver] Phase 2.5: Resume negotiation...")
+            resume_from = load_resume_state(temp_path, filename, expected_hash)
+
+            if resume_from > 0 and resume_from < total_chunks:
+                print(f"  ✓ Resuming from chunk {resume_from}/{total_chunks} "
+                      f"({resume_from * CHUNK_SIZE / (1024**2):.0f} MB already received)")
+                # Re-hash the existing data to continue the running hash
+                running_hash = rehash_existing_data(temp_path, resume_from)
+            else:
+                if resume_from == 0:
+                    # Fresh transfer — clean up any stale temp file
+                    cleanup_temp(temp_path)
+                    cleanup_resume_state(temp_path)
+                    print(f"  ✓ Fresh transfer (no resume state found)")
+                resume_from = 0
+                running_hash = hashlib.new(HASH_ALGORITHM)
+
+            # Send resume offset to sender (encrypted)
+            resume_msg = json.dumps({
+                "resume_from_chunk": resume_from,
+            }).encode("utf-8")
+            send_encrypted(conn, aesgcm, NONCE_RESUME, resume_msg, b"resume")
+
+            # --- Phase 3: Receive Encrypted Chunks ---
+            remaining_chunks = total_chunks - resume_from
+            print(f"\n[Receiver] Phase 3: Receiving {remaining_chunks} encrypted chunks...")
             timer = TransferTimer()
             timer.start()
-            chunk_index = 0
-            running_hash = hashlib.new(HASH_ALGORITHM)
+            chunk_index = resume_from
+            current_filename = filename
+            current_hash = expected_hash
 
-            with open(temp_path, "wb") as f:
+            # Open in append mode if resuming, write mode if fresh
+            file_mode = "ab" if resume_from > 0 else "wb"
+
+            with open(temp_path, file_mode) as f:
                 while True:
                     # Read chunk length
                     ct_len = struct.unpack("!I", recv_exact(conn, 4))[0]
@@ -199,6 +373,7 @@ def receive_file(host: str, port: int, output_dir: str, keys_dir: str) -> None:
                         print(f"\n[FAIL] Nonce mismatch at chunk {chunk_index} "
                               f"— possible reordering attack!", file=sys.stderr)
                         cleanup_temp(temp_path)
+                        cleanup_resume_state(temp_path)
                         conn.close()
                         sys.exit(1)
 
@@ -211,6 +386,7 @@ def receive_file(host: str, port: int, output_dir: str, keys_dir: str) -> None:
                               f"chunk {chunk_index} — data tampered!",
                               file=sys.stderr)
                         cleanup_temp(temp_path)
+                        cleanup_resume_state(temp_path)
                         conn.close()
                         sys.exit(1)
 
@@ -218,6 +394,11 @@ def receive_file(host: str, port: int, output_dir: str, keys_dir: str) -> None:
                     running_hash.update(plaintext)
                     chunk_index += 1
                     timer.add_bytes(len(plaintext))
+
+                    # Save resume state periodically (every 50 chunks)
+                    if chunk_index % 50 == 0:
+                        f.flush()
+                        save_resume_state(temp_path, filename, expected_hash, chunk_index)
 
                     if chunk_index % 100 == 0 or chunk_index == total_chunks:
                         bar = progress_bar(chunk_index, total_chunks)
@@ -230,28 +411,28 @@ def receive_file(host: str, port: int, output_dir: str, keys_dir: str) -> None:
                 f.flush()
                 os.fsync(f.fileno())
 
+            # Save final resume state (in case sentinel verification fails)
+            save_resume_state(temp_path, filename, expected_hash, chunk_index)
+
             # --- Phase 4: Receive and verify sentinel ---
             print(f"\n\n[Receiver] Phase 4: Verifying sentinel...")
-            sentinel_len = struct.unpack("!I", recv_exact(conn, 4))[0]
-            sentinel_nonce = recv_exact(conn, AEAD_NONCE_SIZE)
-            sentinel_ct = recv_exact(conn, sentinel_len)
-
             try:
-                sentinel_plain = aesgcm.decrypt(sentinel_nonce, sentinel_ct, b"sentinel")
+                _, sentinel_plain = recv_encrypted(conn, aesgcm, b"sentinel")
                 sentinel = json.loads(sentinel_plain.decode("utf-8"))
                 if sentinel.get("chunks_sent") != chunk_index:
                     print(f"[FAIL] Chunk count mismatch: expected {sentinel['chunks_sent']}, "
                           f"got {chunk_index}", file=sys.stderr)
-                    cleanup_temp(temp_path)
+                    # Don't delete temp — allow resume
                     sys.exit(1)
                 if sentinel.get("session_id") != session_id:
                     print(f"[FAIL] Session ID mismatch in sentinel!", file=sys.stderr)
                     cleanup_temp(temp_path)
+                    cleanup_resume_state(temp_path)
                     sys.exit(1)
                 print(f"  ✓ Sentinel verified (chunks: {chunk_index}, session: valid)")
             except InvalidTag:
                 print(f"[FAIL] Sentinel decryption failed — tampered!", file=sys.stderr)
-                cleanup_temp(temp_path)
+                # Don't delete temp — allow resume
                 sys.exit(1)
 
             # --- Phase 5: Verify whole-file hash ---
@@ -260,9 +441,13 @@ def receive_file(host: str, port: int, output_dir: str, keys_dir: str) -> None:
 
             if actual_hash == expected_hash:
                 os.rename(temp_path, final_path)
+                cleanup_resume_state(temp_path)  # Clean up state file on success
                 print(f"\n[SUCCESS] File verified and saved!")
                 print(f"  Path:    {os.path.abspath(final_path)}")
                 print(f"  SHA-256: {actual_hash}")
+                if resume_from > 0:
+                    print(f"  Resumed: from chunk {resume_from} (saved "
+                          f"{resume_from * CHUNK_SIZE / (1024**2):.0f} MB of re-transfer)")
                 try:
                     conn.sendall(b"OK: Hash verified")
                 except Exception:
@@ -273,6 +458,7 @@ def receive_file(host: str, port: int, output_dir: str, keys_dir: str) -> None:
                 print(f"  Expected: {expected_hash}", file=sys.stderr)
                 print(f"  Got:      {actual_hash}", file=sys.stderr)
                 cleanup_temp(temp_path)
+                cleanup_resume_state(temp_path)
                 try:
                     conn.sendall(b"FAIL: Hash mismatch")
                 except Exception:
@@ -287,20 +473,23 @@ def receive_file(host: str, port: int, output_dir: str, keys_dir: str) -> None:
 
         except ConnectionError as e:
             print(f"\n[ERROR] Connection error: {e}", file=sys.stderr)
-            if temp_path:
-                cleanup_temp(temp_path)
+            # Save resume state so next run can pick up where we left off
+            if temp_path and current_filename and current_hash and chunk_index > 0:
+                save_resume_state(temp_path, current_filename, current_hash, chunk_index)
+                print(f"  Resume state saved: {chunk_index} chunks received")
             if attempt < MAX_RETRIES:
                 backoff = RETRY_BACKOFF_BASE ** attempt
                 print(f"  Retrying in {backoff:.0f}s...")
                 time.sleep(backoff)
             else:
-                print(f"  Max retries exceeded.", file=sys.stderr)
+                print(f"  Max retries exceeded. Resume state preserved.", file=sys.stderr)
                 sys.exit(1)
 
         except KeyboardInterrupt:
-            print(f"\n[INTERRUPTED] Transfer cancelled.")
-            if temp_path:
-                cleanup_temp(temp_path)
+            print(f"\n[INTERRUPTED] Transfer cancelled. Resume state preserved.")
+            # Save state so next run can resume
+            if temp_path and os.path.exists(temp_path):
+                print(f"  Temp file preserved at: {temp_path}")
             sys.exit(130)
 
 
