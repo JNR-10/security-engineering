@@ -130,7 +130,8 @@ SecurityEngineering/
 | Normal 100 MB transfer (B) | SHA-256 verified, file saved | ✅ |
 | Wrong client certificate (A) | TLS handshake fails, no data sent | ✅ |
 | Wrong Ed25519 key (B) | Signature verification fails, abort | ✅ |
-| Connection drops mid-transfer | Temp file deleted, no corrupt output | ✅ |
+| Connection drops mid-transfer | Temp file deleted (A) / state preserved (B) | ✅ |
+| Resumable transfer (B) | Picks up from last chunk, verifies SHA-256 | ✅ |
 | Tampered ciphertext (B) | AEAD tag fails, chunk rejected | ✅ |
 
 ---

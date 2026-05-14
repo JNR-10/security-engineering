@@ -108,6 +108,8 @@ Protocol phases:
   │  session_key = HKDF-SHA256(shared_secret, salt, info)   │
   ├─ Phase 3: Encrypted Metadata ──────────────────────────┤
   │  AES-GCM encrypt: {filename, size, sha256, session_id} │
+  ├─ Phase 3.5: Resume Negotiation ────────────────────────┤
+  │  Receiver sends requested chunk offset (encrypted)      │
   ├─ Phase 4: Encrypted Chunks ────────────────────────────┤
   │  For each chunk: nonce=counter, AAD=chunk_index         │
   │  Send: len(4B) + nonce(12B) + ciphertext+tag            │
@@ -136,6 +138,7 @@ Nonce allocation:
   0x000000000000000000000001  →  Chunk 1
   ...
   0x000000000000000000000FFF  →  Chunk 4095 (last chunk of 4 GB)
+  0xFDFFFFFFFFFFFFFFFFFFFFFF  →  Resume negotiation
   0xFEFFFFFFFFFFFFFFFFFFFFFF  →  Sentinel message
   0xFFFFFFFFFFFFFFFFFFFFFFFF  →  Metadata message
 
